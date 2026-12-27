@@ -72,6 +72,12 @@ For light priority events, the following columns are also available:
 | `tlpRequestType`        | String
 | `tlpSignalGroupNbr`     | Integer
 
+## File names
+
+A file contains the messages of one event type that were received during one quarter of an hour (UTC), e.g. `2026-12-24T01-2_utc_VP.csv.zst` for 01:15-01:30. Files with private or invalid data have `_private` or `_invalid` after the event type.
+
+A file is uploaded when nothing has been written to it for 15 minutes. If more messages of the same quarter arrive after that, they are saved to a new file with a part number, e.g. `2026-12-24T01-2_utc_VP_part2.csv.zst`. Existing files are never overwritten. To get all data of a quarter, list the files by the beginning of the name instead of using the exact name. The parts can contain the same message more than once, e.g. if the sink restarts before the messages have been acknowledged.
+
 ## Pulsar configuration
 
 Pulsar configuration needs some optimisation for running this application. Important settings that need to be adjusted are:
