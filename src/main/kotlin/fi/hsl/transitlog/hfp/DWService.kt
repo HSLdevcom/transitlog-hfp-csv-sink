@@ -25,8 +25,8 @@ import org.apache.pulsar.client.api.MessageId
 class DWService(
     dataDirectory: Path,
     compressionLevel: Int,
-    sink: CSVSink,
-    privateSink: CSVSink,
+    private val sink: CSVSink,
+    private val privateSink: CSVSink,
     private val msgAcknowledger: (MessageId) -> Unit,
     validators: List<EventValidator> = emptyList(),
 ) {
@@ -74,34 +74,7 @@ class DWService(
     init {
         // Setup task for writing events to files
         scheduledExecutorService.scheduleWithFixedDelay(
-            {
-                // Poll up to MAX_QUEUE_SIZE events from queue
-                val messages =
-                    ArrayList<Pair<IEvent, MessageId>>(min(MAX_QUEUE_SIZE, messageQueue.size))
-                for (i in 1..MAX_QUEUE_SIZE) {
-                    val msg = messageQueue.poll()
-                    if (msg == null) {
-                        break
-                    } else {
-                        messages += msg
-                    }
-                }
-
-                log.debug { "Writing ${messages.size} messages to CSV files" }
-
-                val messagesByFile = messages.groupBy { (hfpData, _) -> getDWFile(hfpData) }
-                // Write messages to files
-                val completionService = ExecutorCompletionService<Void>(fileWriterExecutorService)
-                messagesByFile.forEach { (dwFile, messages) ->
-                    completionService.submit(DWFileWriterRunnable(dwFile, messages), null)
-                }
-
-                // Wait for writing to be done
-                val duration = measureTime { awaitAll(completionService, messagesByFile.size) }
-                log.info {
-                    "Wrote ${messages.size} messages to CSV files in ${duration.inWholeMilliseconds} ms"
-                }
-            },
+            ::writeQueuedEvents,
             15,
             15,
             TimeUnit.SECONDS,
@@ -113,112 +86,109 @@ class DWService(
         val initialDelay = getInitialDelayForUpload(timeBetweenUploads)
 
         scheduledExecutorService.scheduleAtFixedRate(
-            {
-                val dwFilesCopy = dwFiles.toMap()
-                log.info { "Uploading files to blob storage" }
-                for ((key: DWFile.FileFactory.BlobIdentifier, dwFile: DWFile) in
-                    dwFilesCopy.entries) {
-                    if (dwFile.isReadyForUpload()) {
-                        try {
-                            // Close file for writing
-                            dwFile.close()
-
-                            // Upload file to Blob Storage
-                            (if (dwFile.private) {
-                                    privateSink
-                                } else {
-                                    sink
-                                })
-                                .upload(
-                                    dwFile.path,
-                                    name = dwFile.blobName,
-                                    metadata = dwFile.getMetadata(),
-                                )
-
-                            // Acknowledge all messages that were in the file
-                            val ackMsgIds = msgIds[dwFile.path]!!
-                            log.info {
-                                "Acknowledging ${ackMsgIds.size} messages which were written to file ${dwFile.path}"
-                            }
-                            ackMsgIds.forEach(msgAcknowledger)
-                            log.debug { "Messages written to ${dwFile.path} acknowledged" }
-                        } catch (e: Exception) {
-                            log.error(e) { "Failed to upload file ${dwFile.path}" }
-                        }
-                    }
-                }
-
-                var filesUploaded = 0
-
-                log.info {
-                    "Files ready for upload: ${dwFilesCopy.filter { it.value.isReadyForUpload() }.map { "(id = ${it.key}, path = ${it.value.path})" }.joinToString("; ")}"
-                }
-
-                for ((key: DWFile.FileFactory.BlobIdentifier, dwFile: DWFile) in
-                    dwFilesCopy.entries) {
-                    if (dwFile.isReadyForUpload()) {
-                        try {
-                            // Close file for writing
-                            dwFile.close()
-
-                            // Upload file to Blob Storage
-                            (if (dwFile.private) {
-                                    privateSink
-                                } else {
-                                    sink
-                                })
-                                .upload(
-                                    dwFile.path,
-                                    name = dwFile.blobName,
-                                    metadata = dwFile.getMetadata(),
-                                )
-
-                            // Acknowledge all messages that were in the file
-                            val ackMsgIds = msgIds[dwFile.path]
-                            if (ackMsgIds != null) {
-                                log.info {
-                                    "Acknowledging ${ackMsgIds.size} messages which were written to file ${dwFile.path}"
-                                }
-                                ackMsgIds.forEach(msgAcknowledger)
-                            }
-                            log.debug { "Messages written to ${dwFile.path} acknowledged" }
-
-                            msgIds.remove(dwFile.path)
-                            dwFiles.remove(key)
-
-                            Files.delete(dwFile.path)
-
-                            filesUploaded++
-                        } catch (e: Exception) {
-                            log.error(e) { "Failed to upload file to Blob Storage" }
-                        }
-                    }
-                }
-
-                if (filesUploaded == 0) {
-                    noUploadCounter++
-                } else {
-                    noUploadCounter = 0
-                }
-
-                if (noUploadCounter > 2) {
-                    val filesList =
-                        dwFilesCopy.values.joinToString("\n") {
-                            "${it.path} (${it.blobName}), last modified ${
-                        it.getLastModifiedAgo().toMinutes()
-                    }min ago"
-                        }
-                    log.warn {
-                        "No files have been uploaded in last 2 tries, list of files:\n${filesList}"
-                    }
-                }
-
-                log.info { "Done uploading files to blob storage" }
-            },
+            { uploadFiles() },
             initialDelay.seconds,
             timeBetweenUploads.seconds,
             TimeUnit.SECONDS,
         )
+    }
+
+    internal fun writeQueuedEvents() {
+        // Poll up to MAX_QUEUE_SIZE events from queue
+        val messages = ArrayList<Pair<IEvent, MessageId>>(min(MAX_QUEUE_SIZE, messageQueue.size))
+        for (i in 1..MAX_QUEUE_SIZE) {
+            val msg = messageQueue.poll()
+            if (msg == null) {
+                break
+            } else {
+                messages += msg
+            }
+        }
+
+        log.debug { "Writing ${messages.size} messages to CSV files" }
+
+        val messagesByFile = messages.groupBy { (hfpData, _) -> getDWFile(hfpData) }
+        // Write messages to files
+        val completionService = ExecutorCompletionService<Void>(fileWriterExecutorService)
+        messagesByFile.forEach { (dwFile, messages) ->
+            completionService.submit(DWFileWriterRunnable(dwFile, messages), null)
+        }
+
+        // Wait for writing to be done
+        val duration = measureTime { awaitAll(completionService, messagesByFile.size) }
+        log.info {
+            "Wrote ${messages.size} messages to CSV files in ${duration.inWholeMilliseconds} ms"
+        }
+    }
+
+    /** Uploads each ready file once, acknowledges its messages and forgets the file */
+    internal fun uploadFiles(isReady: (DWFile) -> Boolean = DWFile::isReadyForUpload) {
+        val dwFilesCopy = dwFiles.toMap()
+        log.info { "Uploading files to blob storage" }
+
+        var filesUploaded = 0
+
+        log.info {
+            "Files ready for upload: ${dwFilesCopy.filter { isReady(it.value) }.map { "(id = ${it.key}, path = ${it.value.path})" }.joinToString("; ")}"
+        }
+
+        for ((key: DWFile.FileFactory.BlobIdentifier, dwFile: DWFile) in dwFilesCopy.entries) {
+            if (isReady(dwFile)) {
+                try {
+                    // Close file for writing
+                    dwFile.close()
+
+                    // Upload file to Blob Storage
+                    (if (dwFile.private) {
+                            privateSink
+                        } else {
+                            sink
+                        })
+                        .upload(
+                            dwFile.path,
+                            name = dwFile.blobName,
+                            metadata = dwFile.getMetadata(),
+                        )
+
+                    // Acknowledge all messages that were in the file
+                    val ackMsgIds = msgIds[dwFile.path]
+                    if (ackMsgIds != null) {
+                        log.info {
+                            "Acknowledging ${ackMsgIds.size} messages which were written to file ${dwFile.path}"
+                        }
+                        ackMsgIds.forEach(msgAcknowledger)
+                    }
+                    log.debug { "Messages written to ${dwFile.path} acknowledged" }
+
+                    msgIds.remove(dwFile.path)
+                    dwFiles.remove(key)
+
+                    Files.delete(dwFile.path)
+
+                    filesUploaded++
+                } catch (e: Exception) {
+                    log.error(e) { "Failed to upload file to Blob Storage" }
+                }
+            }
+        }
+
+        if (filesUploaded == 0) {
+            noUploadCounter++
+        } else {
+            noUploadCounter = 0
+        }
+
+        if (noUploadCounter > 2) {
+            val filesList =
+                dwFilesCopy.values.joinToString("\n") {
+                    "${it.path} (${it.blobName}), last modified ${
+                it.getLastModifiedAgo().toMinutes()
+            }min ago"
+                }
+            log.warn { "No files have been uploaded in last 2 tries, list of files:\n${filesList}" }
+        }
+
+        log.info { "Done uploading files to blob storage" }
     }
 
     private fun getInitialDelayForUpload(timeBetweenUploads: Duration): Duration {
